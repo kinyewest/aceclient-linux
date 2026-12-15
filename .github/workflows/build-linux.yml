@@ -1,0 +1,97 @@
+name: Build Ace Client Linux
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux Tauri dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Decrypt encrypted source in ephemeral workspace
+        env:
+          ACE_BUILD_KEY: ${{ secrets.ACE_BUILD_KEY }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const crypto = require("crypto");
+            const buf = fs.readFileSync("source.enc");
+            if (buf.subarray(0, 4).toString() !== "ACE1") throw new Error("Invalid bundle");
+            const salt = buf.subarray(4, 20);
+            const iv = buf.subarray(20, 32);
+            const tag = buf.subarray(32, 48);
+            const data = buf.subarray(48);
+            const key = crypto.scryptSync(process.env.ACE_BUILD_KEY, salt, 32);
+            const dec = crypto.createDecipheriv("aes-256-gcm", key, iv);
+            dec.setAuthTag(tag);
+            const out = Buffer.concat([dec.update(data), dec.final()]);
+            fs.writeFileSync("/tmp/ace-src.tar.gz", out);
+          '
+          mkdir -p /tmp/ace-build
+          tar -xzf /tmp/ace-src.tar.gz -C /tmp/ace-build
+          rm -f /tmp/ace-src.tar.gz
+
+      - name: Build stripped Linux release binaries (.AppImage, .deb, ELF)
+        working-directory: /tmp/ace-build/launcher/src-tauri
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: |
+          npx --yes @tauri-apps/cli@2 build --bundles deb,appimage
+
+      - name: Collect & rename release artifacts
+        run: |
+          mkdir -p /tmp/ace-out
+          cp /tmp/ace-build/launcher/src-tauri/target/release/ace-launcher /tmp/ace-out/ace-launcher-rv1-linux-x86_64
+          DEB_FILE=$(find /tmp/ace-build/launcher/src-tauri/target/release/bundle/deb -name "*.deb" | head -n 1)
+          if [ -n "$DEB_FILE" ]; then cp "$DEB_FILE" /tmp/ace-out/Ace-Client-rv1-Linux.deb; fi
+          APP_FILE=$(find /tmp/ace-build/launcher/src-tauri/target/release/bundle/appimage -name "*.AppImage" | head -n 1)
+          if [ -n "$APP_FILE" ]; then cp "$APP_FILE" /tmp/ace-out/Ace-Client-rv1-Linux.AppImage; fi
+          ls -lh /tmp/ace-out
+          rm -rf /tmp/ace-build
+
+      - name: Publish Linux GitHub Release (rv1)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: rv1
+          name: Ace Client — Release Version 1 (rv1) [Linux]
+          body: |
+            ## Ace Client — Release Version 1 (`rv1`) for Linux (x86_64)
+
+            The official first full release of **Ace Client**!
+
+            ### Downloads
+            - **`Ace-Client-rv1-Linux.AppImage`** — Universal Linux AppImage (`chmod +x` and run)
+            - **`Ace-Client-rv1-Linux.deb`** — Debian / Ubuntu installer (`sudo apt install ./Ace-Client-rv1-Linux.deb`)
+            - **`ace-launcher-rv1-linux-x86_64`** — Standalone stripped ELF binary
+
+            ### Highlights
+            - Redesigned frosted white & royal-blue In-Game Mod Menu (`Right Shift`)
+            - Live 3D turned-around player Cape Preview with animated & server-side capes
+            - Clean matte loading screen
+            - Fixed Microsoft sign-in, account verification caching & auto-updater
+            - Built-in Mod Browser (Modrinth + CurseForge), Friends/DMs/Voice, Live 3D Sky Lyrics, Freecam, Freelook, Fullbright, Item Physics, Custom Rain, Minimap, Schematics & Wavey Capes
+          files: /tmp/ace-out/*
